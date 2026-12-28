@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     mem::{size_of, zeroed},
     path::PathBuf,
     ptr::{null, null_mut},
@@ -11,7 +11,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tracktoast::{format_time, Deduper, PlaybackTiming, Position, Settings, TrackKey};
+use tracktoast::{
+    format_time, Deduper, PlaybackTiming, Position, Settings, TrackKey, MAX_OPACITY, MAX_SECONDS,
+    MIN_OPACITY, MIN_SECONDS,
+};
 use windows::{
     Foundation::{EventRegistrationToken, TypedEventHandler},
     Graphics::Imaging::{
@@ -25,7 +28,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-    UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::*, HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 const WM_TRACK: u32 = WM_APP + 10;
 const WM_TRAY: u32 = WM_APP + 11;
@@ -58,7 +61,7 @@ struct Ui {
     dpi: i32,
     taskbar_created: u32,
 }
-thread_local! { static UI:RefCell<Option<Ui>>=const{RefCell::new(None)}; }
+thread_local! { static UI:RefCell<Option<Ui>>=const{RefCell::new(None)}; static SETTINGS_OPEN: Cell<bool> = const { Cell::new(false) }; }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -612,6 +615,175 @@ unsafe fn menu_item(menu: HMENU, id: usize, label: &str, checked: bool) {
         v.as_ptr(),
     );
 }
+const SETTINGS_DIALOG: usize = 102;
+const DURATION_SLIDER: i32 = 1101;
+const DURATION_EDIT: i32 = 1102;
+const OPACITY_SLIDER: i32 = 1103;
+const OPACITY_EDIT: i32 = 1104;
+const TBM_GETPOS: u32 = WM_USER; // commctrl.h: TBM_GETPOS = WM_USER
+
+unsafe fn get_number(dialog: HWND, id: i32) -> Option<u32> {
+    let mut buffer = [0u16; 16];
+    let n = GetDlgItemTextW(dialog, id, buffer.as_mut_ptr(), buffer.len() as i32);
+    if n <= 0 {
+        return None;
+    }
+    String::from_utf16(&buffer[..n as usize])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+unsafe fn set_slider(dialog: HWND, slider: i32, edit: i32, min: u32, max: u32, value: u32) {
+    SendDlgItemMessageW(
+        dialog,
+        slider,
+        TBM_SETRANGE,
+        1,
+        ((max << 16) | min) as LPARAM,
+    );
+    SendDlgItemMessageW(dialog, slider, TBM_SETPOS, 1, value as LPARAM);
+    SendDlgItemMessageW(dialog, edit, EM_SETLIMITTEXT, 3, 0);
+    SetDlgItemInt(dialog, edit, value, 0);
+}
+unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    match msg {
+        WM_INITDIALOG => {
+            if lp == 0 {
+                EndDialog(dialog, IDCANCEL as isize);
+                return 1;
+            }
+            SetWindowLongPtrW(dialog, GWLP_USERDATA, lp);
+            let draft = &*(lp as *const Settings);
+            set_slider(
+                dialog,
+                DURATION_SLIDER,
+                DURATION_EDIT,
+                MIN_SECONDS,
+                MAX_SECONDS,
+                draft.seconds,
+            );
+            set_slider(
+                dialog,
+                OPACITY_SLIDER,
+                OPACITY_EDIT,
+                MIN_OPACITY.into(),
+                MAX_OPACITY.into(),
+                draft.opacity.into(),
+            );
+            SendMessageW(
+                dialog,
+                WM_SETICON,
+                ICON_SMALL as usize,
+                app_icon() as LPARAM,
+            );
+            1
+        }
+        WM_HSCROLL => {
+            for (slider, edit) in [
+                (DURATION_SLIDER, DURATION_EDIT),
+                (OPACITY_SLIDER, OPACITY_EDIT),
+            ] {
+                if lp as HWND == GetDlgItem(dialog, slider) {
+                    let value = SendDlgItemMessageW(dialog, slider, TBM_GETPOS, 0, 0) as u32;
+                    SetDlgItemInt(dialog, edit, value, 0);
+                    return 1;
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xffff) as i32;
+            let notification = ((wp >> 16) & 0xffff) as u32;
+            if notification == EN_CHANGE {
+                let limits = match id {
+                    DURATION_EDIT => Some((DURATION_SLIDER, MIN_SECONDS, MAX_SECONDS)),
+                    OPACITY_EDIT => Some((OPACITY_SLIDER, MIN_OPACITY.into(), MAX_OPACITY.into())),
+                    _ => None,
+                };
+                if let Some((slider, min, max)) = limits {
+                    if let Some(value) = get_number(dialog, id).filter(|v| (min..=max).contains(v))
+                    {
+                        SendDlgItemMessageW(dialog, slider, TBM_SETPOS, 1, value as LPARAM);
+                    }
+                    return 1;
+                }
+            }
+            if id == IDOK {
+                let ptr = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut Settings;
+                if !ptr.is_null() {
+                    if let Some(new) = get_number(dialog, DURATION_EDIT)
+                        .zip(get_number(dialog, OPACITY_EDIT))
+                        .and_then(|(secs, opacity)| (*ptr).with_display(secs, opacity))
+                    {
+                        *ptr = new;
+                        EndDialog(dialog, IDOK as isize);
+                        return 1;
+                    }
+                    MessageBoxW(
+                        dialog,
+                        wide("Enter 1–120 seconds and 10–100% opacity.").as_ptr(),
+                        wide("Check your settings").as_ptr(),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+                return 1;
+            }
+            if id == IDCANCEL {
+                EndDialog(dialog, IDCANCEL as isize);
+                return 1;
+            }
+            0
+        }
+        WM_CLOSE => {
+            EndDialog(dialog, IDCANCEL as isize);
+            1
+        }
+        _ => 0,
+    }
+}
+unsafe fn open_settings(hwnd: HWND, mut draft: Settings) {
+    if SETTINGS_OPEN.with(|open| open.replace(true)) {
+        return;
+    }
+    let init = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_BAR_CLASSES,
+    };
+    if InitCommonControlsEx(&init) == 0 {
+        SETTINGS_OPEN.with(|open| open.set(false));
+        return;
+    }
+    hide(hwnd);
+    let result = DialogBoxParamW(
+        GetModuleHandleW(null()),
+        SETTINGS_DIALOG as *const u16,
+        hwnd,
+        Some(settings_proc),
+        &mut draft as *mut Settings as LPARAM,
+    );
+    SETTINGS_OPEN.with(|open| open.set(false));
+    if result == IDOK as isize {
+        UI.with(|c| {
+            if let Ok(mut state) = c.try_borrow_mut() {
+                if let Some(u) = state.as_mut() {
+                    // Preserve settings not changed in this dialog.
+                    u.settings.seconds = draft.seconds;
+                    u.settings.opacity = draft.opacity;
+                    persist(u.settings);
+                    show(u);
+                }
+            }
+        });
+    } else if result == -1 {
+        MessageBoxW(
+            null_mut(),
+            wide("Could not open TrackToast settings.").as_ptr(),
+            wide("TrackToast").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
 unsafe fn popup(hwnd: HWND) {
     let Some(settings) = UI.with(|c| {
         c.try_borrow()
@@ -621,11 +793,9 @@ unsafe fn popup(hwnd: HWND) {
         return;
     };
     let menu = CreatePopupMenu();
-    let sec = CreatePopupMenu();
-    let opacity = CreatePopupMenu();
     let pos = CreatePopupMenu();
-    if menu.is_null() || sec.is_null() || opacity.is_null() || pos.is_null() {
-        for m in [menu, sec, opacity, pos] {
+    if menu.is_null() || pos.is_null() {
+        for m in [menu, pos] {
             if !m.is_null() {
                 DestroyMenu(m);
             }
@@ -634,17 +804,7 @@ unsafe fn popup(hwnd: HWND) {
     }
     menu_item(menu, 10, "Preview", false);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    for (i, n) in [2, 3, 4, 5, 8, 10, 15].iter().enumerate() {
-        menu_item(
-            sec,
-            100 + i,
-            &format!("{n} seconds"),
-            settings.seconds == *n,
-        );
-    }
-    for (i, n) in [50, 65, 80, 90, 94, 100].iter().enumerate() {
-        menu_item(opacity, 200 + i, &format!("{n}%"), settings.opacity == *n);
-    }
+    menu_item(menu, 13, "Settings…", false);
     for (i, (label, p)) in [
         ("Top right", Position::TopRight),
         ("Top left", Position::TopLeft),
@@ -656,9 +816,7 @@ unsafe fn popup(hwnd: HWND) {
     {
         menu_item(pos, 300 + i, label, settings.position == *p);
     }
-    for (m, label) in [(sec, "Duration"), (opacity, "Opacity"), (pos, "Position")] {
-        AppendMenuW(menu, MF_POPUP, m as usize, wide(label).as_ptr());
-    }
+    AppendMenuW(menu, MF_POPUP, pos as usize, wide("Position").as_ptr());
     menu_item(menu, 11, "Spotify only", settings.only_spotify);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     menu_item(menu, 12, "Exit", false);
@@ -676,6 +834,10 @@ unsafe fn popup(hwnd: HWND) {
     );
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
+    if cmd == 13 {
+        open_settings(hwnd, settings);
+        return;
+    }
     if cmd == 12 {
         DestroyWindow(hwnd);
         return;
@@ -692,16 +854,6 @@ unsafe fn popup(hwnd: HWND) {
                             .store(u.settings.only_spotify, Ordering::Release);
                         wake(&u.refresh);
                         persist(u.settings);
-                    }
-                    100..=106 => {
-                        u.settings.seconds = [2, 3, 4, 5, 8, 10, 15][(cmd - 100) as usize];
-                        persist(u.settings);
-                        show(u);
-                    }
-                    200..=205 => {
-                        u.settings.opacity = [50, 65, 80, 90, 94, 100][(cmd - 200) as usize];
-                        persist(u.settings);
-                        show(u);
                     }
                     300..=303 => {
                         u.settings.position = [
@@ -873,7 +1025,9 @@ pub fn run() {
         });
         tray(hwnd, true);
         thread::spawn(move || watch(hwnd_bits, worker_shared, worker_tx, rx));
-        if std::env::args().any(|a| a == "--preview") {
+        if std::env::args().any(|a| a == "--settings") {
+            open_settings(hwnd, settings);
+        } else if std::env::args().any(|a| a == "--preview") {
             UI.with(|c| {
                 if let Some(u) = c.borrow_mut().as_mut() {
                     show(u);

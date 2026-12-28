@@ -23,19 +23,34 @@ impl Default for Settings {
         }
     }
 }
+pub const MIN_SECONDS: u32 = 1;
+pub const MAX_SECONDS: u32 = 120;
+pub const MIN_OPACITY: u8 = 10;
+pub const MAX_OPACITY: u8 = 100;
 impl Settings {
+    /// Reject invalid input and leave existing preferences untouched.
+    pub fn with_display(mut self, seconds: u32, opacity: u32) -> Option<Self> {
+        if !(MIN_SECONDS..=MAX_SECONDS).contains(&seconds)
+            || !(u32::from(MIN_OPACITY)..=u32::from(MAX_OPACITY)).contains(&opacity)
+        {
+            return None;
+        }
+        self.seconds = seconds;
+        self.opacity = opacity as u8;
+        Some(self)
+    }
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
         for (k, v) in text.lines().filter_map(|line| line.split_once('=')) {
             match k.trim() {
                 "seconds" => {
                     if let Ok(n) = v.trim().parse::<u32>() {
-                        s.seconds = n.clamp(2, 15);
+                        s.seconds = n.clamp(MIN_SECONDS, MAX_SECONDS);
                     }
                 }
                 "opacity" => {
                     if let Ok(n) = v.trim().parse::<u8>() {
-                        s.opacity = n.clamp(50, 100);
+                        s.opacity = n.clamp(MIN_OPACITY, MAX_OPACITY);
                     }
                 }
                 "position" => {
@@ -171,11 +186,24 @@ mod tests {
         assert_eq!(Settings::parse(&s.encode()), s);
     }
     #[test]
+    fn arbitrary_display_values_round_trip_and_validate() {
+        let d = Settings::default();
+        let s = d.with_display(7, 73).unwrap();
+        assert_eq!(Settings::parse(&s.encode()), s);
+        assert_eq!(d.with_display(1, 10).unwrap().seconds, 1);
+        assert_eq!(d.with_display(120, 100).unwrap().opacity, 100);
+        for (seconds, opacity) in [(0, 73), (121, 73), (7, 9), (7, 101), (7, u32::MAX)] {
+            assert!(d.with_display(seconds, opacity).is_none());
+        }
+        assert_eq!(s.position, d.position);
+        assert_eq!(s.only_spotify, d.only_spotify);
+    }
+    #[test]
     fn invalid_settings_clamped() {
         let s =
             Settings::parse("seconds=999\nopacity=0\nposition=unknown\nonly_spotify=x\nunknown=x");
-        assert_eq!(s.seconds, 15);
-        assert_eq!(s.opacity, 50);
+        assert_eq!(s.seconds, MAX_SECONDS);
+        assert_eq!(s.opacity, MIN_OPACITY);
         assert_eq!(s.position, Position::TopRight);
         assert!(s.only_spotify);
     }

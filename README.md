@@ -9,7 +9,7 @@ A small native Windows x64 music-notification utility built with Rust, Win32/GDI
 - Non-activating notification on a new playing track, with title, artist and album artwork.
 - Track elapsed time, total duration and progress, **when the media application exposes a valid timeline**; otherwise the timing is omitted. Progress redraws only while the card is visible.
 - Custom embedded executable and tray icon.
-- Right-click the tray icon: notification duration (2–15 seconds), opacity (50–100%), screen corner, Spotify-only toggle, Preview and Exit. Left-click to preview. Click the card to dismiss.
+- Right-click the tray icon → Settings: customize notification duration (1–120 seconds) and opacity (10–100%) using sliders or exact numeric input. Save to persist and preview, Cancel to keep previous values. The menu also includes screen corner, Spotify-only toggle, Preview and Exit. Left-click to preview. Click the card to dismiss. Start with `--settings` to open the settings dialog on startup.
 - Per-monitor DPI scaling; local settings in `%LOCALAPPDATA%\TrackToast\settings.ini`.
 - Event-driven background behavior, bounded coalescing, a single instance, no autostart and no administrator permissions.
 
@@ -35,6 +35,6 @@ The preview executable is unsigned. Do not disable Windows protections to run it
 
 ## Validation
 
-Version 0.1.0 launched successfully on Windows 11 with Spotify, and a user observed the popup. Version 0.2.0 adds timing and the custom icon; the Rust tests and Windows x64 cross-build are passing. Windows runtime testing of the new timing and icon is still required. RAM/CPU results depend on the machine and measurement method.
+Version 0.1.0 launched successfully on Windows 11 with Spotify, and a user observed the popup. Version 0.2.0 launched successfully on Windows 11; Spotify provided a valid timeline. Version 0.2.1 replaces fixed duration/opacity presets with a compact native settings dialog. Rust tests and the Windows x64 cross-build are passing; the new settings dialog requires native runtime verification. RAM/CPU results depend on the machine and measurement method.
 
 The design keeps media-session subscriptions idle between events, caches only the downscaled artwork, coalesces notifications and rejects missing or invalid timeline data. The dependencies are pinned in `Cargo.lock`. Third-party notices are provided in the preview package.
