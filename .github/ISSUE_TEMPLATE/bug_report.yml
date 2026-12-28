@@ -1,0 +1,31 @@
+name: Bug report
+description: Help improve TrackToast by describing a reproducible issue.
+title: "[Bug] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: TrackToast version
+      placeholder: "0.2.3"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and media player
+      placeholder: "Windows 11, Spotify desktop"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Explain what you did and what happened. Redact personal data from screenshots.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true

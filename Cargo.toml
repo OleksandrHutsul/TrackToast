@@ -2,6 +2,9 @@
 name = "tracktoast"
 version = "0.2.3"
 edition = "2021"
+license = "MIT"
+description = "Lightweight native Windows now-playing notifications"
+repository = "https://github.com/OleksandrHutsul/TrackToast"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58.0", features = ["Foundation", "Foundation_Collections", "Media_Control", "Storage_Streams", "Graphics_Imaging", "Win32_System_WinRT"] }
