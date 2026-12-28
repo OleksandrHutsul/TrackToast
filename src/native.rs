@@ -1,3 +1,4 @@
+use std::result::Result::Ok;
 use std::{
     cell::{Cell, RefCell},
     mem::{size_of, zeroed},
@@ -26,7 +27,7 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
+    Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::{
         Controls::*, HiDpi::*, Input::KeyboardAndMouse::GetFocus, Shell::*, WindowsAndMessaging::*,
@@ -642,6 +643,8 @@ struct SettingsSkin {
     field: HBRUSH,
     title: HFONT,
     label: HFONT,
+    body: HFONT,
+    gdiplus: usize,
 }
 impl SettingsSkin {
     unsafe fn new(draft: Settings) -> Self {
@@ -651,16 +654,27 @@ impl SettingsSkin {
             field: CreateSolidBrush(FIELD),
             title: null_mut(),
             label: null_mut(),
+            body: null_mut(),
+            gdiplus: 0,
         }
     }
 }
 impl Drop for SettingsSkin {
     fn drop(&mut self) {
         unsafe {
-            for object in [self.background, self.field, self.title, self.label] {
+            for object in [
+                self.background,
+                self.field,
+                self.title,
+                self.label,
+                self.body,
+            ] {
                 if !object.is_null() {
                     DeleteObject(object);
                 }
+            }
+            if self.gdiplus != 0 {
+                GdiplusShutdown(self.gdiplus);
             }
         }
     }
@@ -678,12 +692,12 @@ unsafe fn font_at(dpi: i32, size: i32, weight: i32) -> HFONT {
         DEFAULT_CHARSET as u32,
         OUT_DEFAULT_PRECIS as u32,
         CLIP_DEFAULT_PRECIS as u32,
-        ANTIALIASED_QUALITY as u32,
+        CLEARTYPE_QUALITY as u32,
         DEFAULT_PITCH as u32,
         wide("Segoe UI").as_ptr(),
     )
 }
-unsafe fn rounded(hdc: HDC, rc: RECT, color: u32, radius: i32, stroke: Option<u32>) {
+unsafe fn rounded_gdi(hdc: HDC, rc: RECT, color: u32, radius: i32, stroke: Option<u32>) {
     if rc.right <= rc.left || rc.bottom <= rc.top {
         return;
     }
@@ -711,14 +725,54 @@ unsafe fn rounded(hdc: HDC, rc: RECT, color: u32, radius: i32, stroke: Option<u3
     }
     DeleteObject(brush);
 }
-unsafe fn draw_slider(n: &NMCUSTOMDRAW) {
-    let hwnd = n.hdr.hwndFrom;
+fn argb(color: u32) -> u32 {
+    0xff000000 | ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff)
+}
+unsafe fn rounded(hdc: HDC, rc: RECT, color: u32, diameter: i32, stroke: Option<u32>) {
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
+    }
+    let mut graphics: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(hdc, &mut graphics) != 0 || graphics.is_null() {
+        rounded_gdi(hdc, rc, color, diameter, stroke);
+        return;
+    }
+    GdipSetPageUnit(graphics, UnitPixel);
+    GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
+    GdipSetPixelOffsetMode(graphics, PixelOffsetModeHighQuality);
+    let l = rc.left as f32;
+    let t = rc.top as f32;
+    let w = (rc.right - rc.left) as f32;
+    let h = (rc.bottom - rc.top) as f32;
+    let d = (diameter as f32).min(w).min(h).max(0.1);
+    let mut path: *mut GpPath = null_mut();
+    let mut brush: *mut GpSolidFill = null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) == 0 && !path.is_null() {
+        GdipAddPathArc(path, l, t, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, l + w - d, t, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, l + w - d, t + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, l, t + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+        if GdipCreateSolidFill(argb(color), &mut brush) == 0 && !brush.is_null() {
+            GdipFillPath(graphics, brush.cast(), path);
+            GdipDeleteBrush(brush.cast());
+        }
+        if let Some(line) = stroke {
+            let mut pen: *mut GpPen = null_mut();
+            if GdipCreatePen1(argb(line), 1.0, UnitPixel, &mut pen) == 0 && !pen.is_null() {
+                GdipDrawPath(graphics, pen, path);
+                GdipDeletePen(pen);
+            }
+        }
+        GdipDeletePath(path);
+    }
+    GdipDeleteGraphics(graphics);
+}
+unsafe fn render_slider(hwnd: HWND, hdc: HDC, rc: RECT) {
     let dpi = GetDpiForWindow(hwnd).max(96) as i32;
     let sc = |v| px(v, dpi);
-    let mut rc: RECT = zeroed();
     let mut channel: RECT = zeroed();
     let mut thumb: RECT = zeroed();
-    GetClientRect(hwnd, &mut rc);
     SendMessageW(
         hwnd,
         TBM_GETCHANNELRECT,
@@ -726,7 +780,7 @@ unsafe fn draw_slider(n: &NMCUSTOMDRAW) {
         &mut channel as *mut RECT as LPARAM,
     );
     SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, &mut thumb as *mut RECT as LPARAM);
-    fill(n.hdc, &rc, BG);
+    fill(hdc, &rc, BG);
     let y = (rc.top + rc.bottom) / 2;
     let left = channel.left.max(rc.left + sc(9));
     let right = channel.right.min(rc.right - sc(9));
@@ -737,11 +791,13 @@ unsafe fn draw_slider(n: &NMCUSTOMDRAW) {
         right,
         bottom: y + sc(3),
     };
-    rounded(n.hdc, line, TRACK, sc(6), None);
-    rounded(n.hdc, RECT { right: x, ..line }, ACCENT, sc(6), None);
-    let radius = sc(8);
+    rounded(hdc, line, TRACK, sc(6), None);
+    if x > left {
+        rounded(hdc, RECT { right: x, ..line }, ACCENT, sc(6), None);
+    }
+    let radius = sc(7).max(3);
     rounded(
-        n.hdc,
+        hdc,
         RECT {
             left: x - radius,
             top: y - radius,
@@ -750,15 +806,11 @@ unsafe fn draw_slider(n: &NMCUSTOMDRAW) {
         },
         ACCENT,
         radius * 2,
-        Some(if GetFocus() == hwnd {
-            FOREGROUND
-        } else {
-            ACCENT
-        }),
+        None,
     );
     if GetFocus() == hwnd {
         rounded(
-            n.hdc,
+            hdc,
             RECT {
                 left: x - sc(3),
                 top: y - sc(3),
@@ -770,6 +822,107 @@ unsafe fn draw_slider(n: &NMCUSTOMDRAW) {
             None,
         );
     }
+}
+unsafe fn paint_slider(hwnd: HWND, hdc: HDC) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    if rc.right <= 0 || rc.bottom <= 0 || hdc.is_null() {
+        return;
+    }
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    if mem.is_null() || bmp.is_null() {
+        if !mem.is_null() {
+            DeleteDC(mem);
+        }
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        render_slider(hwnd, hdc, rc);
+        return;
+    }
+    let old = SelectObject(mem, bmp);
+    render_slider(hwnd, mem, rc);
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+unsafe extern "system" fn slider_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            paint_slider(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_PRINTCLIENT if wp != 0 => {
+            paint_slider(hwnd, wp as HDC);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(slider_proc), id);
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        _ => {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            // Invalidate the entire track after the native control handles input/position.
+            // The offscreen buffer then replaces all pixels, including the previous thumb.
+            if matches!(
+                msg,
+                TBM_SETPOS
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_KEYDOWN
+                    | WM_KEYUP
+                    | WM_SETFOCUS
+                    | WM_KILLFOCUS
+                    | WM_SIZE
+                    | WM_CAPTURECHANGED
+            ) || (msg == WM_MOUSEMOVE && (wp & 1) != 0)
+            {
+                InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
+            }
+            result
+        }
+    }
+}
+unsafe fn center_edit(dialog: HWND, id: i32) {
+    let edit = GetDlgItem(dialog, id);
+    let dc = GetDC(edit);
+    if dc.is_null() {
+        return;
+    }
+    let font = SendMessageW(edit, WM_GETFONT, 0, 0) as HFONT;
+    let selected = if font.is_null() {
+        null_mut()
+    } else {
+        SelectObject(dc, font)
+    };
+    let mut tm: TEXTMETRICW = zeroed();
+    let mut rect: RECT = zeroed();
+    GetTextMetricsW(dc, &mut tm);
+    GetClientRect(edit, &mut rect);
+    if !selected.is_null() {
+        SelectObject(dc, selected);
+    }
+    ReleaseDC(edit, dc);
+    let pad = ((rect.bottom - rect.top - tm.tmHeight) / 2).max(0);
+    rect.top += pad;
+    rect.bottom = rect.top + tm.tmHeight.max(1);
+    rect.left += 2;
+    rect.right -= 2;
+    SendMessageW(edit, EM_SETRECTNP, 0, &rect as *const RECT as LPARAM);
 }
 unsafe fn draw_setting_button(d: &DRAWITEMSTRUCT) {
     let dpi = GetDpiForWindow(d.hwndItem).max(96) as i32;
@@ -876,6 +1029,25 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
             let dpi = GetDpiForWindow(dialog).max(96) as i32;
             (*skin).title = font_at(dpi, 22, 600);
             (*skin).label = font_at(dpi, 15, 600);
+            (*skin).body = font_at(dpi, 14, 400);
+            if !(*skin).body.is_null() {
+                for id in [
+                    DURATION_EDIT,
+                    OPACITY_EDIT,
+                    DURATION_HINT,
+                    OPACITY_HINT,
+                    SUBTITLE_LABEL,
+                    IDOK,
+                    IDCANCEL,
+                ] {
+                    SendDlgItemMessageW(dialog, id, WM_SETFONT, (*skin).body as usize, 1);
+                }
+            }
+            for id in [DURATION_SLIDER, OPACITY_SLIDER] {
+                SetWindowSubclass(GetDlgItem(dialog, id), Some(slider_proc), 1, 0);
+            }
+            center_edit(dialog, DURATION_EDIT);
+            center_edit(dialog, OPACITY_EDIT);
             if !(*skin).title.is_null() {
                 SendDlgItemMessageW(dialog, TITLE_LABEL, WM_SETFONT, (*skin).title as usize, 1);
             }
@@ -935,20 +1107,6 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
                 (*skin).background as isize
             }
         }
-        WM_NOTIFY if lp != 0 => {
-            let hdr = &*(lp as *const NMHDR);
-            if hdr.code == NM_CUSTOMDRAW
-                && [DURATION_SLIDER as usize, OPACITY_SLIDER as usize].contains(&hdr.idFrom)
-            {
-                let custom = &*(lp as *const NMCUSTOMDRAW);
-                if custom.dwDrawStage == CDDS_PREPAINT {
-                    draw_slider(custom);
-                    SetWindowLongPtrW(dialog, DWLP_MSGRESULT as i32, CDRF_SKIPDEFAULT as isize);
-                    return 1;
-                }
-            }
-            0
-        }
         WM_DRAWITEM if lp != 0 => {
             let d = &*(lp as *const DRAWITEMSTRUCT);
             if d.CtlType == ODT_BUTTON && [IDOK as u32, IDCANCEL as u32].contains(&d.CtlID) {
@@ -965,7 +1123,10 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
             ] {
                 if lp as HWND == GetDlgItem(dialog, slider) {
                     let value = SendDlgItemMessageW(dialog, slider, TBM_GETPOS, 0, 0) as u32;
-                    SetDlgItemInt(dialog, edit, value, 0);
+                    if get_number(dialog, edit) != Some(value) {
+                        SetDlgItemInt(dialog, edit, value, 0);
+                    }
+                    InvalidateRect(GetDlgItem(dialog, slider), null(), 0);
                     return 1;
                 }
             }
@@ -983,7 +1144,9 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
                 if let Some((slider, min, max)) = limits {
                     if let Some(value) = get_number(dialog, id).filter(|v| (min..=max).contains(v))
                     {
-                        SendDlgItemMessageW(dialog, slider, TBM_SETPOS, 1, value as LPARAM);
+                        if SendDlgItemMessageW(dialog, slider, TBM_GETPOS, 0, 0) as u32 != value {
+                            SendDlgItemMessageW(dialog, slider, TBM_SETPOS, 1, value as LPARAM);
+                        }
                     }
                     return 1;
                 }
@@ -1035,6 +1198,15 @@ unsafe fn open_settings(hwnd: HWND, draft: Settings) {
     }
     hide(hwnd);
     let mut skin = SettingsSkin::new(draft);
+    let input = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        DebugEventCallback: 0,
+        SuppressBackgroundThread: 0,
+        SuppressExternalCodecs: 1,
+    };
+    if GdiplusStartup(&mut skin.gdiplus, &input, null_mut()) != 0 {
+        skin.gdiplus = 0;
+    }
     let result = DialogBoxParamW(
         GetModuleHandleW(null()),
         SETTINGS_DIALOG as *const u16,
