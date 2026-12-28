@@ -26,9 +26,11 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::*,
+    Graphics::{Dwm::*, Gdi::*},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-    UI::{Controls::*, HiDpi::*, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::*, HiDpi::*, Input::KeyboardAndMouse::GetFocus, Shell::*, WindowsAndMessaging::*,
+    },
 };
 const WM_TRACK: u32 = WM_APP + 10;
 const WM_TRAY: u32 = WM_APP + 11;
@@ -622,6 +624,222 @@ const OPACITY_SLIDER: i32 = 1103;
 const OPACITY_EDIT: i32 = 1104;
 const TBM_GETPOS: u32 = WM_USER; // commctrl.h: TBM_GETPOS = WM_USER
 
+const TITLE_LABEL: i32 = 1110;
+const DURATION_LABEL: i32 = 1111;
+const OPACITY_LABEL: i32 = 1112;
+const DURATION_HINT: i32 = 1113;
+const OPACITY_HINT: i32 = 1114;
+const SUBTITLE_LABEL: i32 = 1115;
+const BG: u32 = 0x00271e1b; // #1B1E27, same as the notification
+const FIELD: u32 = 0x003a3027; // #27303A
+const TRACK: u32 = 0x004d4037;
+const ACCENT: u32 = 0x00a8dc62;
+const FOREGROUND: u32 = 0x00fcf8f7;
+const MUTED: u32 = 0x00cfbdb5;
+struct SettingsSkin {
+    draft: Settings,
+    background: HBRUSH,
+    field: HBRUSH,
+    title: HFONT,
+    label: HFONT,
+}
+impl SettingsSkin {
+    unsafe fn new(draft: Settings) -> Self {
+        Self {
+            draft,
+            background: CreateSolidBrush(BG),
+            field: CreateSolidBrush(FIELD),
+            title: null_mut(),
+            label: null_mut(),
+        }
+    }
+}
+impl Drop for SettingsSkin {
+    fn drop(&mut self) {
+        unsafe {
+            for object in [self.background, self.field, self.title, self.label] {
+                if !object.is_null() {
+                    DeleteObject(object);
+                }
+            }
+        }
+    }
+}
+unsafe fn font_at(dpi: i32, size: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        -px(size, dpi),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        ANTIALIASED_QUALITY as u32,
+        DEFAULT_PITCH as u32,
+        wide("Segoe UI").as_ptr(),
+    )
+}
+unsafe fn rounded(hdc: HDC, rc: RECT, color: u32, radius: i32, stroke: Option<u32>) {
+    if rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
+    }
+    let brush = CreateSolidBrush(color);
+    if brush.is_null() {
+        return;
+    }
+    let pen = stroke
+        .map(|c| CreatePen(PS_SOLID, 1, c))
+        .unwrap_or(null_mut());
+    let old_brush = SelectObject(hdc, brush);
+    let old_pen = SelectObject(
+        hdc,
+        if pen.is_null() {
+            GetStockObject(NULL_PEN)
+        } else {
+            pen
+        },
+    );
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    if !pen.is_null() {
+        DeleteObject(pen);
+    }
+    DeleteObject(brush);
+}
+unsafe fn draw_slider(n: &NMCUSTOMDRAW) {
+    let hwnd = n.hdr.hwndFrom;
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let sc = |v| px(v, dpi);
+    let mut rc: RECT = zeroed();
+    let mut channel: RECT = zeroed();
+    let mut thumb: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    SendMessageW(
+        hwnd,
+        TBM_GETCHANNELRECT,
+        0,
+        &mut channel as *mut RECT as LPARAM,
+    );
+    SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, &mut thumb as *mut RECT as LPARAM);
+    fill(n.hdc, &rc, BG);
+    let y = (rc.top + rc.bottom) / 2;
+    let left = channel.left.max(rc.left + sc(9));
+    let right = channel.right.min(rc.right - sc(9));
+    let x = ((thumb.left + thumb.right) / 2).clamp(left, right.max(left));
+    let line = RECT {
+        left,
+        top: y - sc(3),
+        right,
+        bottom: y + sc(3),
+    };
+    rounded(n.hdc, line, TRACK, sc(6), None);
+    rounded(n.hdc, RECT { right: x, ..line }, ACCENT, sc(6), None);
+    let radius = sc(8);
+    rounded(
+        n.hdc,
+        RECT {
+            left: x - radius,
+            top: y - radius,
+            right: x + radius,
+            bottom: y + radius,
+        },
+        ACCENT,
+        radius * 2,
+        Some(if GetFocus() == hwnd {
+            FOREGROUND
+        } else {
+            ACCENT
+        }),
+    );
+    if GetFocus() == hwnd {
+        rounded(
+            n.hdc,
+            RECT {
+                left: x - sc(3),
+                top: y - sc(3),
+                right: x + sc(3),
+                bottom: y + sc(3),
+            },
+            BG,
+            sc(6),
+            None,
+        );
+    }
+}
+unsafe fn draw_setting_button(d: &DRAWITEMSTRUCT) {
+    let dpi = GetDpiForWindow(d.hwndItem).max(96) as i32;
+    let primary = d.CtlID == IDOK as u32;
+    let selected = d.itemState & ODS_SELECTED != 0;
+    let focused = d.itemState & ODS_FOCUS != 0;
+    let rc = d.rcItem;
+    fill(d.hDC, &rc, BG);
+    let color = if primary {
+        if selected {
+            rgb(72, 185, 138)
+        } else {
+            ACCENT
+        }
+    } else {
+        if selected {
+            rgb(50, 62, 73)
+        } else {
+            FIELD
+        }
+    };
+    rounded(d.hDC, rc, color, px(10, dpi), focused.then_some(FOREGROUND));
+    let face = wide(if primary { "Save & preview" } else { "Cancel" });
+    let font = SendMessageW(d.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+    let old = if font.is_null() {
+        null_mut()
+    } else {
+        SelectObject(d.hDC, font)
+    };
+    SetBkMode(d.hDC, TRANSPARENT as i32);
+    SetTextColor(d.hDC, if primary { BG } else { FOREGROUND });
+    let mut target = rc;
+    DrawTextW(
+        d.hDC,
+        face.as_ptr(),
+        (face.len() - 1) as i32,
+        &mut target,
+        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+    );
+    if !old.is_null() {
+        SelectObject(d.hDC, old);
+    }
+}
+unsafe fn dark_title(dialog: HWND) {
+    let enabled = 1i32;
+    let corner = DWMWCP_ROUND;
+    for (attribute, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, &enabled as *const i32),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const i32),
+    ] {
+        let _ = DwmSetWindowAttribute(
+            dialog,
+            attribute as u32,
+            value.cast(),
+            size_of::<i32>() as u32,
+        );
+    }
+    for (attribute, color) in [
+        (DWMWA_CAPTION_COLOR, BG),
+        (DWMWA_TEXT_COLOR, FOREGROUND),
+        (DWMWA_BORDER_COLOR, TRACK),
+    ] {
+        let _ = DwmSetWindowAttribute(
+            dialog,
+            attribute as u32,
+            (&color as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    }
+}
 unsafe fn get_number(dialog: HWND, id: i32) -> Option<u32> {
     let mut buffer = [0u16; 16];
     let n = GetDlgItemTextW(dialog, id, buffer.as_mut_ptr(), buffer.len() as i32);
@@ -654,7 +872,21 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
                 return 1;
             }
             SetWindowLongPtrW(dialog, GWLP_USERDATA, lp);
-            let draft = &*(lp as *const Settings);
+            let skin = lp as *mut SettingsSkin;
+            let dpi = GetDpiForWindow(dialog).max(96) as i32;
+            (*skin).title = font_at(dpi, 22, 600);
+            (*skin).label = font_at(dpi, 15, 600);
+            if !(*skin).title.is_null() {
+                SendDlgItemMessageW(dialog, TITLE_LABEL, WM_SETFONT, (*skin).title as usize, 1);
+            }
+            if !(*skin).label.is_null() {
+                for id in [DURATION_LABEL, OPACITY_LABEL] {
+                    SendDlgItemMessageW(dialog, id, WM_SETFONT, (*skin).label as usize, 1);
+                }
+            }
+            dark_title(dialog);
+            SendMessageW(dialog, DM_SETDEFID, IDOK as usize, 0);
+            let draft = (*skin).draft;
             set_slider(
                 dialog,
                 DURATION_SLIDER,
@@ -678,6 +910,53 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
                 app_icon() as LPARAM,
             );
             1
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+            let skin = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *const SettingsSkin;
+            if skin.is_null() {
+                return 0;
+            }
+            let hdc = wp as HDC;
+            let id = GetDlgCtrlID(lp as HWND);
+            if msg == WM_CTLCOLOREDIT {
+                SetBkMode(hdc, OPAQUE as i32);
+                SetBkColor(hdc, FIELD);
+                SetTextColor(hdc, FOREGROUND);
+                (*skin).field as isize
+            } else {
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetBkColor(hdc, BG);
+                let color = if [DURATION_HINT, OPACITY_HINT, SUBTITLE_LABEL].contains(&id) {
+                    MUTED
+                } else {
+                    FOREGROUND
+                };
+                SetTextColor(hdc, color);
+                (*skin).background as isize
+            }
+        }
+        WM_NOTIFY if lp != 0 => {
+            let hdr = &*(lp as *const NMHDR);
+            if hdr.code == NM_CUSTOMDRAW
+                && [DURATION_SLIDER as usize, OPACITY_SLIDER as usize].contains(&hdr.idFrom)
+            {
+                let custom = &*(lp as *const NMCUSTOMDRAW);
+                if custom.dwDrawStage == CDDS_PREPAINT {
+                    draw_slider(custom);
+                    SetWindowLongPtrW(dialog, DWLP_MSGRESULT as i32, CDRF_SKIPDEFAULT as isize);
+                    return 1;
+                }
+            }
+            0
+        }
+        WM_DRAWITEM if lp != 0 => {
+            let d = &*(lp as *const DRAWITEMSTRUCT);
+            if d.CtlType == ODT_BUTTON && [IDOK as u32, IDCANCEL as u32].contains(&d.CtlID) {
+                draw_setting_button(d);
+                1
+            } else {
+                0
+            }
         }
         WM_HSCROLL => {
             for (slider, edit) in [
@@ -710,13 +989,13 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
                 }
             }
             if id == IDOK {
-                let ptr = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut Settings;
+                let ptr = GetWindowLongPtrW(dialog, GWLP_USERDATA) as *mut SettingsSkin;
                 if !ptr.is_null() {
                     if let Some(new) = get_number(dialog, DURATION_EDIT)
                         .zip(get_number(dialog, OPACITY_EDIT))
-                        .and_then(|(secs, opacity)| (*ptr).with_display(secs, opacity))
+                        .and_then(|(secs, opacity)| (*ptr).draft.with_display(secs, opacity))
                     {
-                        *ptr = new;
+                        (*ptr).draft = new;
                         EndDialog(dialog, IDOK as isize);
                         return 1;
                     }
@@ -742,7 +1021,7 @@ unsafe extern "system" fn settings_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: 
         _ => 0,
     }
 }
-unsafe fn open_settings(hwnd: HWND, mut draft: Settings) {
+unsafe fn open_settings(hwnd: HWND, draft: Settings) {
     if SETTINGS_OPEN.with(|open| open.replace(true)) {
         return;
     }
@@ -755,12 +1034,13 @@ unsafe fn open_settings(hwnd: HWND, mut draft: Settings) {
         return;
     }
     hide(hwnd);
+    let mut skin = SettingsSkin::new(draft);
     let result = DialogBoxParamW(
         GetModuleHandleW(null()),
         SETTINGS_DIALOG as *const u16,
-        hwnd,
+        null_mut(),
         Some(settings_proc),
-        &mut draft as *mut Settings as LPARAM,
+        &mut skin as *mut SettingsSkin as LPARAM,
     );
     SETTINGS_OPEN.with(|open| open.set(false));
     if result == IDOK as isize {
@@ -768,8 +1048,8 @@ unsafe fn open_settings(hwnd: HWND, mut draft: Settings) {
             if let Ok(mut state) = c.try_borrow_mut() {
                 if let Some(u) = state.as_mut() {
                     // Preserve settings not changed in this dialog.
-                    u.settings.seconds = draft.seconds;
-                    u.settings.opacity = draft.opacity;
+                    u.settings.seconds = skin.draft.seconds;
+                    u.settings.opacity = skin.draft.opacity;
                     persist(u.settings);
                     show(u);
                 }
@@ -903,7 +1183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if let Some(t) = update {
                             let announce = t.announce;
                             u.track = Some(t);
-                            if announce {
+                            if announce && !SETTINGS_OPEN.with(Cell::get) {
                                 show(u);
                             } else if u.shared.visible.load(Ordering::Acquire) {
                                 InvalidateRect(hwnd, null(), 0);
@@ -915,6 +1195,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_TRAY => {
+            if SETTINGS_OPEN.with(Cell::get) {
+                return 0;
+            }
             let e = lp as u32;
             if e == WM_RBUTTONUP || e == WM_CONTEXTMENU {
                 popup(hwnd);

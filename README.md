@@ -35,6 +35,6 @@ The preview executable is unsigned. Do not disable Windows protections to run it
 
 ## Validation
 
-Version 0.1.0 launched successfully on Windows 11 with Spotify, and a user observed the popup. Version 0.2.0 launched successfully on Windows 11; Spotify provided a valid timeline. Version 0.2.1 replaces fixed duration/opacity presets with a compact native settings dialog. Rust tests and the Windows x64 cross-build are passing; the new settings dialog requires native runtime verification. RAM/CPU results depend on the machine and measurement method.
+Version 0.1.0 launched successfully on Windows 11 with Spotify, and a user observed the popup. Version 0.2.0 launched successfully on Windows 11; Spotify provided a valid timeline. Version 0.2.1 replaces fixed duration/opacity presets with a compact native settings dialog. Version 0.2.2 adds a custom dark Graphite/Mint skin for the settings window using the same native GDI stack. Rust tests and the Windows x64 cross-build are passing; the new settings dialog requires native runtime verification. RAM/CPU results depend on the machine and measurement method.
 
 The design keeps media-session subscriptions idle between events, caches only the downscaled artwork, coalesces notifications and rejects missing or invalid timeline data. The dependencies are pinned in `Cargo.lock`. Third-party notices are provided in the preview package.
